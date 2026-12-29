@@ -9544,27 +9544,41 @@ function saveUserStore(store) {
   _userStoreCache = store;
   localStorage.setItem(USER_STORE_KEY, JSON.stringify(store));
   // NOTE: Do NOT sync all users to Supabase here
-  // Supabase is source of truth — only update specific user via saveUserToSupabase()
+  // Supabase is source of truth — tulis user melalui umInsertUser/umUpdateUser/umDeleteUser
 }
 
-async function saveUserToSupabase(u) {
-  try {
-    await supaFetch('/rest/v1/users', {
-      method: 'POST',
-      prefer: 'resolution=merge-duplicates',
-      body: JSON.stringify([{
-        id: u.id, name: u.name, role: u.role,
-        color: u.color || '#1A5CC8',
-        bg: u.bg || '#EEF4FF',
-        ...(u.password ? { password: u.password } : {}),
-        active: u.active !== false,
-        created: u.created || new Date().toISOString(),
-        last_login: u.lastLogin || null,
-      }]),
-    });
-  } catch(e) {
-    console.warn('Save user to Supabase failed:', e);
-  }
+// ── Tulis user ke Supabase ───────────────────────────────────
+// JANGAN guna upsert (resolution=merge-duplicates) di sini: anon key tak dibenarkan
+// SELECT kolum `password`, jadi upsert yang bawa password ditolak (42501).
+// Semua fungsi ini THROW kalau gagal — papar "berjaya" hanya selepas await selesai.
+async function umWriteUser(method, filter, body) {
+  const rows = await supaFetch('/rest/v1/users?' + filter + 'select=id', {
+    method,
+    prefer: 'return=representation',
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  });
+  if (!rows || rows.length !== 1) throw new Error('Tiada rekod pengguna diubah');
+}
+function umInsertUser(u)          { return umWriteUser('POST', '', u); }
+function umUpdateUser(id, fields) { return umWriteUser('PATCH', 'id=eq.' + encodeURIComponent(id) + '&', fields); }
+function umDeleteUser(id)         { return umWriteUser('DELETE', 'id=eq.' + encodeURIComponent(id) + '&'); }
+
+function umErrorText(e) {
+  console.error('Tulis pengguna gagal:', e);
+  const msg = String(e && e.message || e);
+  if (msg.includes('23505')) return 'ID login sudah wujud — pilih ID lain.';
+  if (msg.includes('23503')) return 'Pengguna ini masih dipakai rekod lain — guna Nyahaktifkan.';
+  return 'GAGAL simpan ke pelayan. Refresh page dan cuba semula.';
+}
+
+// Elak klik dua kali menghantar dua permintaan
+let umSaving = false;
+async function umRunSave(fn) {
+  if (umSaving) return;
+  umSaving = true;
+  try { await fn(); }
+  catch(e) { showToast(umErrorText(e), true); }
+  finally { umSaving = false; }
 }
 
 // ── Simple hash for display (not real security, just obfuscation) ─
@@ -9748,7 +9762,7 @@ function clearUserForm() {
 }
 
 // ── Save functions ───────────────────────────────────────────
-function saveNewUser() {
+async function saveNewUser() {
   const name  = (document.getElementById('nuf_name')?.value||'').trim().toUpperCase();
   const id    = (document.getElementById('nuf_id')?.value||'').trim().toLowerCase().replace(/\s+/g,'_');
   const role  = document.getElementById('nuf_role')?.value || 'sales';
@@ -9757,33 +9771,30 @@ function saveNewUser() {
   if (!name) { showToast('Sila isi nama pengguna!', true); return; }
   if (!id)   { showToast('Sila isi ID login!', true); return; }
   if (pw.length < 6) { showToast('Password minimum 6 aksara!', true); return; }
-
-  const store = loadUserStore();
-  if (store[id]) { showToast('ID login sudah wujud — pilih ID lain.', true); return; }
+  if (loadUserStore()[id]) { showToast('ID login sudah wujud — pilih ID lain.', true); return; }
 
   const rc = ROLE_CONFIG[role] || ROLE_CONFIG.sales;
-  store[id] = {
-    id, name, role,
-    color: rc.color, bg: rc.bg,
-    password: pw,
-    active: true,
-    created: new Date().toISOString(),
-    lastLogin: null,
-  };
-  saveUserStore(store);
-  saveUserToSupabase(store[id]);
+  const base = { id, name, role, color: rc.color, bg: rc.bg, active: true, created: new Date().toISOString() };
 
-  // Also add to USERS runtime object so current session recognises them
-  USERS[id] = { name, role, color: rc.color, bg: rc.bg };
+  await umRunSave(async () => {
+    await umInsertUser({ ...base, password: pw });
 
-  showToast('Pengguna ' + name + ' berjaya ditambah! ✓', false);
-  clearUserForm();
-  renderUserMgmt();
+    // Password sengaja tidak disimpan dalam localStorage
+    const store = loadUserStore();
+    store[id] = { ...base, lastLogin: null };
+    saveUserStore(store);
+
+    // Also add to USERS runtime object so current session recognises them
+    USERS[id] = { name, role, color: rc.color, bg: rc.bg };
+
+    showToast('Pengguna ' + name + ' berjaya ditambah! ✓', false);
+    clearUserForm();
+    renderUserMgmt();
+  });
 }
 
-function saveUserEdit(id) {
-  const store = loadUserStore();
-  const u = store[id];
+async function saveUserEdit(id) {
+  const u = loadUserStore()[id];
   if (!u) return;
 
   const newName = (document.getElementById('uf_name')?.value||'').trim().toUpperCase();
@@ -9794,64 +9805,64 @@ function saveUserEdit(id) {
   if (!newName) { showToast('Nama tidak boleh kosong!', true); return; }
   if (!newId)   { showToast('ID tidak boleh kosong!', true); return; }
   if (newPw && newPw.length < 6) { showToast('Password minimum 6 aksara!', true); return; }
-
-  // Handle ID change
-  if (newId !== id) {
-    if (store[newId]) { showToast('ID ' + newId + ' sudah wujud!', true); return; }
-    store[newId] = { ...u, id:newId, name:newName, role:newRole };
-    if (newPw) store[newId].password = newPw;
-    delete store[id];
-    USERS[newId] = { name:newName, role:newRole, color:u.color, bg:u.bg };
-    delete USERS[id];
-    umSelectedId = newId;
-  } else {
-    store[id].name = newName;
-    store[id].role = newRole;
-    if (newPw) store[id].password = newPw;
-    USERS[id] = { ...USERS[id], name:newName, role:newRole };
-  }
+  if (newId !== id && loadUserStore()[newId]) { showToast('ID ' + newId + ' sudah wujud!', true); return; }
 
   const rc = ROLE_CONFIG[newRole] || ROLE_CONFIG.sales;
-  const finalId = newId !== id ? newId : id;
-  store[finalId].color = rc.color;
-  store[finalId].bg    = rc.bg;
+  const fields = { id: newId, name: newName, role: newRole, color: rc.color, bg: rc.bg };
 
-  saveUserStore(store);
-  saveUserToSupabase(store[finalId]);
-  showToast('Maklumat ' + newName + ' berjaya dikemaskini ✓');
-  renderUserMgmt();
-  renderUserEditForm(finalId);
+  await umRunSave(async () => {
+    await umUpdateUser(id, newPw ? { ...fields, password: newPw } : fields);
+
+    const store = loadUserStore();
+    if (newId !== id) { delete store[id]; delete USERS[id]; }
+    store[newId] = { ...u, ...fields };
+    USERS[newId] = { name: newName, role: newRole, color: rc.color, bg: rc.bg };
+    saveUserStore(store);
+
+    umSelectedId = newId;
+    showToast('Maklumat ' + newName + ' berjaya dikemaskini ✓');
+    renderUserMgmt();
+    renderUserEditForm(newId);
+  });
 }
 
-function toggleUserActive(id) {
-  const store = loadUserStore();
-  if (!store[id]) return;
-  const isOnlyAdmin = store[id].role === 'admin' &&
-    Object.values(store).filter(x => x.role === 'admin' && x.active).length <= 1;
+async function toggleUserActive(id) {
+  const u = loadUserStore()[id];
+  if (!u) return;
+  const isOnlyAdmin = u.role === 'admin' &&
+    Object.values(loadUserStore()).filter(x => x.role === 'admin' && x.active).length <= 1;
   if (isOnlyAdmin) { showToast('Mesti ada sekurang-kurang 1 Admin aktif!', true); return; }
 
-  store[id].active = !store[id].active;
-  saveUserStore(store);
-  saveUserToSupabase(store[id]);
-  const action = store[id].active ? 'diaktifkan' : 'dinyahaktifkan';
-  showToast('Akaun ' + store[id].name + ' ' + action + ' ✓');
-  renderUserMgmt();
-  renderUserEditForm(id);
+  const active = !u.active;
+  await umRunSave(async () => {
+    await umUpdateUser(id, { active });
+
+    const store = loadUserStore();
+    store[id] = { ...u, active };
+    saveUserStore(store);
+    showToast('Akaun ' + u.name + ' ' + (active ? 'diaktifkan' : 'dinyahaktifkan') + ' ✓');
+    renderUserMgmt();
+    renderUserEditForm(id);
+  });
 }
 
-function confirmDeleteUser(id) {
-  const store = loadUserStore();
-  const u = store[id];
+async function confirmDeleteUser(id) {
+  const u = loadUserStore()[id];
   if (!u) return;
   if (currentUser.id === id) { showToast('Tidak boleh padam akaun sendiri!', true); return; }
-  if (confirm('Padam pengguna "' + u.name + '" (@' + id + ')? Tindakan ini tidak boleh dibatalkan.')) {
+  if (!confirm('Padam pengguna "' + u.name + '" (@' + id + ')? Tindakan ini tidak boleh dibatalkan.')) return;
+
+  await umRunSave(async () => {
+    await umDeleteUser(id);
+
+    const store = loadUserStore();
     delete store[id];
     delete USERS[id];
     saveUserStore(store);
     showToast('Pengguna ' + u.name + ' dipadam.');
     clearUserForm();
     renderUserMgmt();
-  }
+  });
 }
 
 // ======================================
@@ -9919,9 +9930,12 @@ async function submitChpw() {
     if (!rows || !rows.length) { showErr('Password lama tidak betul.'); return; }
   }
 
-  store[chpwTargetId].password = newPw;
-  saveUserStore(store);
-  saveUserToSupabase(store[chpwTargetId]);
+  try {
+    await umUpdateUser(chpwTargetId, { password: newPw });
+  } catch(e) {
+    showErr(umErrorText(e));
+    return;
+  }
 
   closeChpwModal();
   showToast('Password berjaya ditukar ✓');
