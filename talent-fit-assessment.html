@@ -429,11 +429,14 @@ function renderAdminLogin() {
     btn.innerHTML = `<span class="spin"></span> Mengesahkan…`;
     err.innerHTML = '';
     try {
-      const rows = await supaFetch(`/rest/v1/users?select=id,name,role,color,bg,password,active&id=eq.${encodeURIComponent(userId)}`);
-      if (!rows || !rows.length) throw new Error('ID tidak dijumpai.');
+      // Password disemak di server (sama seperti dod-login.html) — tak pernah dibaca di browser
+      const rows = await supaFetch('/rest/v1/rpc/check_login', {
+        method: 'POST',
+        body: JSON.stringify({ p_id: userId, p_password: pw }),
+      });
+      if (!rows || !rows.length) throw new Error('ID atau kata laluan salah.');
       const u = rows[0];
       if (u.active === false) throw new Error('Akaun ini tidak aktif.');
-      if (pw !== (u.password || 'DOD2026')) throw new Error('Kata laluan salah.');
       if (u.role !== 'admin') throw new Error('Akaun ini tiada akses Admin.');
       const sess = { id:u.id, name:u.name, role:u.role, color:u.color||'#1A5CC8', bg:u.bg||'#EEF4FF' };
       localStorage.setItem('dod_session', JSON.stringify(sess));
