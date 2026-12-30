@@ -10085,8 +10085,10 @@ function selectSkuSuggestion(rowId, skuCode, label, skuDbId, isAddon, isPostage)
   row.skuCode = skuCode;
   row.skuDbId = skuDbId || null;
   // Auto-set addon flag
+  const pcsBefore = countedItemPcs();
   if (isAddon) row.isAddon = true;
   if (isPostage) { row.isAddon = true; row.isPostage = true; }
+  clearPcsIfAllAddon(pcsBefore);
   const input = document.getElementById('id_' + rowId);
   if (input) input.value = displayName;
   closeSkuDropdown();
@@ -10125,7 +10127,9 @@ function addItemRow(desc='', qty=0, price=0, isAddon=false, supSlot='s1') {
 }
 
 function removeItemRow(id) {
+  const pcsBefore = countedItemPcs();
   itemRows = itemRows.filter(r => r.id !== id);
+  clearPcsIfAllAddon(pcsBefore);
   closeSkuDropdown();
   renderItemRows();
   recalcItems();
@@ -10198,10 +10202,28 @@ function renderItemRows() {
   </td></tr>`;
 }
 
+// Jumlah PCS dari item bukan addon (yang dikira dalam KPI)
+function countedItemPcs() {
+  return itemRows.filter(r => !r.isAddon).reduce((s,r) => s + (parseFloat(r.qty)||0), 0);
+}
+
+// recalcItems() tak sentuh kotak PCS bila jumlah = 0 (supaya PCS yang diisi manual kekal).
+// Jadi bila perubahan staff menyebabkan tinggal addon sahaja, PCS lama mesti dikosongkan
+// di sini — kalau tidak PCS addon termasuk dalam KPI & sasaran komisyen.
+// Sengaja TIDAK dipanggil masa load order, supaya order lama tak berubah bila dibuka.
+function clearPcsIfAllAddon(pcsBefore) {
+  if (pcsBefore <= 0 || countedItemPcs() > 0) return;
+  if (!itemRows.some(r => r.isAddon)) return;
+  const pcsField = document.getElementById('f_pcs');
+  if (pcsField) pcsField.value = 0;
+}
+
 function toggleItemAddon(id) {
   const row = itemRows.find(r => r.id === id);
   if (!row) return;
+  const pcsBefore = countedItemPcs();
   row.isAddon = !row.isAddon;
+  clearPcsIfAllAddon(pcsBefore);
   renderItemRows();
   recalcItems();
 }
