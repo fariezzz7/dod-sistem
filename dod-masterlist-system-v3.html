@@ -2821,6 +2821,28 @@ tr:hover .row-actions{opacity:1;}
 </datalist>
 <div class="toast" id="toast"></div>
 
+<!-- SAHKAN PASSWORD ADMIN (urus pengguna) -->
+<div class="modal-bg" id="umAuthModalBg">
+  <div class="chpw-modal">
+    <div class="modal-header">
+      <div class="modal-title-text">🔐 Sahkan Password Anda</div>
+      <button class="um-btn-secondary" onclick="umAuthClose()">✕ Tutup</button>
+    </div>
+    <div class="modal-body">
+      <div id="umAuthText" style="font-size:13px;color:var(--text);margin-bottom:14px;"></div>
+      <div class="um-field">
+        <label>Password anda (admin)</label>
+        <input type="password" id="umAuthPw" autocomplete="current-password" placeholder="Password akaun anda sendiri" onkeydown="if(event.key==='Enter')umAuthSubmit()">
+      </div>
+      <div id="umAuthError" style="display:none;background:var(--redbg);border:1px solid var(--redb);border-radius:7px;padding:8px 12px;font-size:12px;color:var(--red);margin-top:4px;"></div>
+    </div>
+    <div class="modal-footer">
+      <button class="um-btn-secondary" onclick="umAuthClose()">Batal</button>
+      <button class="um-btn-primary" id="umAuthBtn" onclick="umAuthSubmit()">Sahkan</button>
+    </div>
+  </div>
+</div>
+
 <!-- NOTIFICATION BELL (floating) -->
 <div class="notif-bell-wrap" id="notifWrap">
   <div class="notif-perm-toast" id="notifPermToast" onclick="requestNotifPermission()">
@@ -9544,41 +9566,65 @@ function saveUserStore(store) {
   _userStoreCache = store;
   localStorage.setItem(USER_STORE_KEY, JSON.stringify(store));
   // NOTE: Do NOT sync all users to Supabase here
-  // Supabase is source of truth — tulis user melalui umInsertUser/umUpdateUser/umDeleteUser
+  // Supabase is source of truth — tulis user melalui umAdminRpc()
 }
 
-// ── Tulis user ke Supabase ───────────────────────────────────
-// JANGAN guna upsert (resolution=merge-duplicates) di sini: anon key tak dibenarkan
-// SELECT kolum `password`, jadi upsert yang bawa password ditolak (42501).
-// Semua fungsi ini THROW kalau gagal — papar "berjaya" hanya selepas await selesai.
-async function umWriteUser(method, filter, body) {
-  const rows = await supaFetch('/rest/v1/users?' + filter + 'select=id', {
-    method,
-    prefer: 'return=representation',
-    ...(body ? { body: JSON.stringify(body) } : {}),
-  });
-  if (!rows || rows.length !== 1) throw new Error('Tiada rekod pengguna diubah');
+// ── Tulis user melalui fungsi server ─────────────────────────
+// Table `users` dikunci: browser tak boleh tulis terus. Fungsi server menyemak
+// password admin pada setiap permintaan. Semua panggilan THROW kalau gagal —
+// papar "berjaya" hanya selepas await selesai.
+function umRpc(fn, args) {
+  return supaFetch('/rest/v1/rpc/' + fn, { method: 'POST', body: JSON.stringify(args) });
 }
-function umInsertUser(u)          { return umWriteUser('POST', '', u); }
-function umUpdateUser(id, fields) { return umWriteUser('PATCH', 'id=eq.' + encodeURIComponent(id) + '&', fields); }
-function umDeleteUser(id)         { return umWriteUser('DELETE', 'id=eq.' + encodeURIComponent(id) + '&'); }
+function umAdminRpc(fn, adminPw, args) {
+  return umRpc(fn, { p_admin_id: currentUser.id, p_admin_password: adminPw, ...args });
+}
 
 function umErrorText(e) {
   console.error('Tulis pengguna gagal:', e);
   const msg = String(e && e.message || e);
   if (msg.includes('23505')) return 'ID login sudah wujud — pilih ID lain.';
   if (msg.includes('23503')) return 'Pengguna ini masih dipakai rekod lain — guna Nyahaktifkan.';
+  const fromServer = msg.match(/"code":"P0001".*"message":"([^"]+)"/);
+  if (fromServer) return fromServer[1];
   return 'GAGAL simpan ke pelayan. Refresh page dan cuba semula.';
 }
 
-// Elak klik dua kali menghantar dua permintaan
-let umSaving = false;
-async function umRunSave(fn) {
-  if (umSaving) return;
-  umSaving = true;
-  try { await fn(); }
-  catch(e) { showToast(umErrorText(e), true); }
-  finally { umSaving = false; }
+// Minta password admin, kemudian jalankan action(password). Modal kekal terbuka kalau gagal.
+let umAuthAction = null;
+function umConfirmWithPassword(text, action) {
+  umAuthAction = action;
+  document.getElementById('umAuthText').textContent = text;
+  document.getElementById('umAuthPw').value = '';
+  document.getElementById('umAuthError').style.display = 'none';
+  document.getElementById('umAuthModalBg').classList.add('open');
+  setTimeout(() => document.getElementById('umAuthPw').focus(), 80);
+}
+
+function umAuthClose() {
+  umAuthAction = null;
+  document.getElementById('umAuthPw').value = '';
+  document.getElementById('umAuthModalBg').classList.remove('open');
+}
+
+async function umAuthSubmit() {
+  const btn   = document.getElementById('umAuthBtn');
+  const pw    = document.getElementById('umAuthPw').value;
+  const errEl = document.getElementById('umAuthError');
+  if (btn.disabled || !umAuthAction) return;
+
+  const showErr = msg => { errEl.textContent = msg; errEl.style.display = 'block'; };
+  if (!pw) { showErr('Sila isi password anda.'); return; }
+
+  btn.disabled = true;
+  try {
+    await umAuthAction(pw);
+    umAuthClose();
+  } catch(e) {
+    showErr(umErrorText(e));
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 // ── Simple hash for display (not real security, just obfuscation) ─
@@ -9762,7 +9808,7 @@ function clearUserForm() {
 }
 
 // ── Save functions ───────────────────────────────────────────
-async function saveNewUser() {
+function saveNewUser() {
   const name  = (document.getElementById('nuf_name')?.value||'').trim().toUpperCase();
   const id    = (document.getElementById('nuf_id')?.value||'').trim().toLowerCase().replace(/\s+/g,'_');
   const role  = document.getElementById('nuf_role')?.value || 'sales';
@@ -9776,8 +9822,10 @@ async function saveNewUser() {
   const rc = ROLE_CONFIG[role] || ROLE_CONFIG.sales;
   const base = { id, name, role, color: rc.color, bg: rc.bg, active: true, created: new Date().toISOString() };
 
-  await umRunSave(async () => {
-    await umInsertUser({ ...base, password: pw });
+  umConfirmWithPassword('Tambah pengguna ' + name + ' (@' + id + ')', async adminPw => {
+    await umAdminRpc('user_admin_add', adminPw, {
+      p_id: id, p_name: name, p_role: role, p_color: rc.color, p_bg: rc.bg, p_password: pw,
+    });
 
     // Password sengaja tidak disimpan dalam localStorage
     const store = loadUserStore();
@@ -9793,7 +9841,7 @@ async function saveNewUser() {
   });
 }
 
-async function saveUserEdit(id) {
+function saveUserEdit(id) {
   const u = loadUserStore()[id];
   if (!u) return;
 
@@ -9810,8 +9858,11 @@ async function saveUserEdit(id) {
   const rc = ROLE_CONFIG[newRole] || ROLE_CONFIG.sales;
   const fields = { id: newId, name: newName, role: newRole, color: rc.color, bg: rc.bg };
 
-  await umRunSave(async () => {
-    await umUpdateUser(id, newPw ? { ...fields, password: newPw } : fields);
+  umConfirmWithPassword('Simpan perubahan ' + newName + ' (@' + newId + ')' + (newPw ? ' dan tukar password dia' : ''), async adminPw => {
+    await umAdminRpc('user_admin_update', adminPw, {
+      p_id: id, p_new_id: newId, p_name: newName, p_role: newRole,
+      p_color: rc.color, p_bg: rc.bg, p_new_password: newPw || null,
+    });
 
     const store = loadUserStore();
     if (newId !== id) { delete store[id]; delete USERS[id]; }
@@ -9826,7 +9877,7 @@ async function saveUserEdit(id) {
   });
 }
 
-async function toggleUserActive(id) {
+function toggleUserActive(id) {
   const u = loadUserStore()[id];
   if (!u) return;
   const isOnlyAdmin = u.role === 'admin' &&
@@ -9834,8 +9885,8 @@ async function toggleUserActive(id) {
   if (isOnlyAdmin) { showToast('Mesti ada sekurang-kurang 1 Admin aktif!', true); return; }
 
   const active = !u.active;
-  await umRunSave(async () => {
-    await umUpdateUser(id, { active });
+  umConfirmWithPassword((active ? 'Aktifkan' : 'Nyahaktifkan') + ' akaun ' + u.name + ' (@' + id + ')', async adminPw => {
+    await umAdminRpc('user_admin_update', adminPw, { p_id: id, p_active: active });
 
     const store = loadUserStore();
     store[id] = { ...u, active };
@@ -9846,14 +9897,13 @@ async function toggleUserActive(id) {
   });
 }
 
-async function confirmDeleteUser(id) {
+function confirmDeleteUser(id) {
   const u = loadUserStore()[id];
   if (!u) return;
   if (currentUser.id === id) { showToast('Tidak boleh padam akaun sendiri!', true); return; }
-  if (!confirm('Padam pengguna "' + u.name + '" (@' + id + ')? Tindakan ini tidak boleh dibatalkan.')) return;
 
-  await umRunSave(async () => {
-    await umDeleteUser(id);
+  umConfirmWithPassword('Padam pengguna ' + u.name + ' (@' + id + ')? Tindakan ini tidak boleh dibatalkan.', async adminPw => {
+    await umAdminRpc('user_admin_delete', adminPw, { p_id: id });
 
     const store = loadUserStore();
     delete store[id];
@@ -9915,23 +9965,9 @@ async function submitChpw() {
   const u = store[chpwTargetId];
   if (!u) { showErr('Pengguna tidak ditemui.'); return; }
 
-  if (!chpwIsAdmin) {
-    // Semak password lama melalui server — password sebenar tak pernah dibaca di browser
-    let rows;
-    try {
-      rows = await supaFetch('/rest/v1/rpc/check_login', {
-        method: 'POST',
-        body: JSON.stringify({ p_id: chpwTargetId, p_password: oldPw }),
-      });
-    } catch(e) {
-      showErr('Gagal sambung ke pelayan. Cuba semula.');
-      return;
-    }
-    if (!rows || !rows.length) { showErr('Password lama tidak betul.'); return; }
-  }
-
+  // Server semak password lama dan simpan yang baru dalam satu langkah
   try {
-    await umUpdateUser(chpwTargetId, { password: newPw });
+    await umRpc('user_change_password', { p_id: chpwTargetId, p_old_password: oldPw, p_new_password: newPw });
   } catch(e) {
     showErr(umErrorText(e));
     return;
